@@ -1,0 +1,18 @@
+# Render Blueprint: New > Blueprint, pick this repo. Fill in the keys marked sync: false in the dashboard.
+services:
+  - type: web
+    name: kai-voice-kam
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: FORWARDED_ALLOW_IPS   # Render's proxy sets the visitor IP; needed for per-IP limits
+        value: "*"
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false

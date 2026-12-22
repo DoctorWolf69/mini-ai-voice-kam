@@ -4,14 +4,17 @@ Browser does speech-to-text (Web Speech API, improved by /stt) and sends text to
 Here Claude runs a tool loop over mock seller data and streams each step back as it happens.
 /tts turns the reply into speech.
 """
+import hmac
 import json
+import logging
 import os
 import pathlib
 import re
+import threading
 import time
 import urllib.request
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from datetime import date, datetime, timedelta
 
 import anthropic
@@ -32,9 +35,75 @@ if (HERE / ".env").exists():
             os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 MODEL = os.environ.get("KAM_MODEL", "claude-haiku-5-5")  # fast model for voice turns
-ACCESS_CODE = os.environ.get("ACCESS_CODE", "")  # set this before putting the app on a public link
+ACCESS_CODE = os.environ.get("ACCESS_CODE", "")  # optional: require ?code=... in the link
 SYSTEM_PROMPT = (HERE / "prompt.md").read_text(encoding="utf-8")
-client = anthropic.Anthropic()
+log = logging.getLogger("kam")
+claude = anthropic.Anthropic() if os.environ.get("ANTHROPIC_API_KEY") else None
+
+# Optional self-hosted model, e.g. Ollama on a Mac mini. Ollama speaks the same Messages API,
+# so the same SDK works; only the address and model name change. If it can't be reached, Claude answers.
+LOCAL_URL = os.environ.get("LOCAL_LLM_URL", "")  # e.g. http://mac-mini.local:11434
+LOCAL_MODEL = os.environ.get("LOCAL_MODEL", "qwen3:14b")
+local = anthropic.Anthropic(base_url=LOCAL_URL, api_key="ollama", timeout=90, max_retries=0) if LOCAL_URL else None
+
+
+def ask_model(**kw):
+    if local:
+        try:
+            return local.messages.create(model=LOCAL_MODEL, **kw)
+        except (anthropic.APIConnectionError, anthropic.APITimeoutError) as e:
+            if not claude:
+                raise
+            log.warning("local model unreachable (%s), using Claude", e)
+    if not claude:
+        raise RuntimeError("no model configured: set ANTHROPIC_API_KEY or LOCAL_LLM_URL")
+    return claude.messages.create(model=MODEL, output_config={"effort": "low"}, **kw)
+
+
+# ---------------------------------------------------------------- cost guards
+# For a public demo: strangers must not be able to burn the API credits. All limits are env-tunable.
+# ponytail: in-memory, single process; a restart resets them. Use Redis if it ever runs on several instances.
+def env_int(name, default):
+    return int(os.environ.get(name, default))
+
+
+LIMITS = {
+    "turns_per_ip_hour": env_int("MAX_TURNS_PER_IP_HOUR", 40),  # one full call is about 6 turns
+    "turns_per_call": env_int("MAX_TURNS_PER_CALL", 20),
+    "turns_per_day": env_int("MAX_TURNS_PER_DAY", 400),         # all visitors together
+    "tts_chars_per_day": env_int("MAX_TTS_CHARS_PER_DAY", 20000),  # ElevenLabs; above it the browser voice is used
+    "stt_per_day": env_int("MAX_STT_PER_DAY", 400),
+    "sessions": env_int("MAX_SESSIONS", 200),
+}
+_hits = defaultdict(deque)      # ip -> times of recent turns
+_daily = Counter()              # (date, what) -> count
+_lock = threading.Lock()
+
+
+def over_limit(ip):
+    """Counts one chat turn. Returns a reason string if a limit is hit, else None."""
+    now, today = time.time(), date.today().isoformat()
+    with _lock:
+        q = _hits[ip]
+        while q and now - q[0] > 3600:
+            q.popleft()
+        if len(q) >= LIMITS["turns_per_ip_hour"]:
+            return "ip"
+        if _daily[today, "turns"] >= LIMITS["turns_per_day"]:
+            return "day"
+        q.append(now)
+        _daily[today, "turns"] += 1
+    return None
+
+
+def spend(what, amount, cap):
+    """Adds to today's counter for an optional paid service; False if it would go over the cap."""
+    key = (date.today().isoformat(), what)
+    with _lock:
+        if _daily[key] + amount > LIMITS[cap]:
+            return False
+        _daily[key] += amount
+    return True
 
 # ---------------------------------------------------------------- mock data
 # The five headline numbers come straight from the assignment.
@@ -291,10 +360,7 @@ def agent_turn(session, user_text):
     session["messages"].append({"role": "user", "content": user_text})
     spoke = False
     for _ in range(8):  # cap tool rounds per turn
-        resp = client.messages.create(
-            model=MODEL, max_tokens=2000, system=SYSTEM_PROMPT, tools=TOOLS,
-            messages=session["messages"], output_config={"effort": "low"},
-        )
+        resp = ask_model(max_tokens=2000, system=SYSTEM_PROMPT, tools=TOOLS, messages=session["messages"])
         session["messages"].append({"role": "assistant", "content": resp.content})
         text = " ".join(b.text for b in resp.content if b.type == "text").strip()
         if resp.stop_reason in ("max_tokens", "refusal"):
@@ -339,37 +405,68 @@ def index():
     return FileResponse(HERE / "index.html")
 
 
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.get("/seller")
+def seller():
+    """The headline numbers, so the page can show the seller's file before the call starts (mock data)."""
+    return {"seller": SELLER["seller"], "category": SELLER["category"],
+            "last_month": SELLER["last_month"], "this_month": SELLER["this_month"]}
+
+
 def allowed(code):
     """If ACCESS_CODE is set, every API call must send it (the page reads it from ?code= in the link)."""
-    return not ACCESS_CODE or code == ACCESS_CODE
+    return not ACCESS_CODE or hmac.compare_digest(code, ACCESS_CODE)
+
+
+BUSY = {"ip": "You've reached this demo's hourly limit. Please try again in an hour.",
+        "day": "This demo has reached its limit for today. Please try again tomorrow.",
+        "call": "This call has reached its length limit. Please start a new call."}
 
 
 @app.post("/chat")
-def chat(body: Chat, x_access_code: str = Header("")):
+def chat(body: Chat, request: Request, x_access_code: str = Header("")):
     """Streams one JSON object per line (NDJSON): session id first, then the events from agent_turn."""
     if not allowed(x_access_code):
         return Response(status_code=401)
     now = time.time()
     for old in [k for k, v in SESSIONS.items() if now - v["seen"] > SESSION_IDLE_SECONDS]:
         del SESSIONS[old]
-    sid = body.session_id or str(uuid.uuid4())
-    session = SESSIONS.setdefault(sid, {"messages": [], "plan": {}})
+    sid = body.session_id if body.session_id in SESSIONS else str(uuid.uuid4())  # never trust a made-up id
+    if sid not in SESSIONS and len(SESSIONS) >= LIMITS["sessions"]:
+        del SESSIONS[min(SESSIONS, key=lambda k: SESSIONS[k]["seen"])]  # forget the longest-idle call
+    session = SESSIONS.setdefault(sid, {"messages": [], "plan": {}, "spoken": set(), "turns": 0})
     session["seen"] = now
+    greeting = not session["messages"]  # the greeting is fixed text: it costs nothing, so it isn't counted
+    limit = None
+    if not greeting:
+        session["turns"] += 1
+        limit = "call" if session["turns"] > LIMITS["turns_per_call"] else over_limit(request.client.host)
 
     def stream():
         n = len(session["messages"])
         yield json.dumps({"type": "session", "session_id": sid, "seller": SELLER["seller"]}) + "\n"
+        if limit:
+            yield json.dumps({"type": "limit", "text": BUSY[limit]}) + "\n"
+            return
         try:
             for event in agent_turn(session, body.text[:2000]):
+                if event["type"] in ("say", "reply"):
+                    session["spoken"].add(event["text"])  # /tts will only voice what Kai said
                 yield json.dumps(event) + "\n"
-        except Exception as e:  # e.g. missing key, rate limit: show it in the UI
+        except Exception:
+            log.exception("chat turn failed")  # full detail stays in the server log
             del session["messages"][n:]  # roll back this turn so the seller can just say it again
-            yield json.dumps({"type": "error", "text": f"{type(e).__name__}: {e}"}) + "\n"
+            yield json.dumps({"type": "error", "text": "Kai is unavailable right now. Please try again in a minute."}) + "\n"
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
 
 
 class TTS(BaseModel):
+    session_id: str = ""
     text: str
 
 
@@ -379,7 +476,9 @@ def tts(body: TTS, x_access_code: str = Header("")):
     if not allowed(x_access_code):
         return Response(status_code=401)
     key = os.environ.get("ELEVENLABS_API_KEY")
-    if not key or not body.text.strip():
+    session = SESSIONS.get(body.session_id)
+    # Only lines Kai said in this call, so /tts can't be used as a free voice service; daily budget on top.
+    if not key or not session or body.text not in session["spoken"] or not spend("tts_chars", len(body.text), "tts_chars_per_day"):
         return Response(status_code=204)
     voice = os.environ.get("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
     req = urllib.request.Request(
@@ -417,6 +516,8 @@ async def stt(request: Request, x_access_code: str = Header("")):
     audio = await request.body()
     if not key or not audio or len(audio) > 5_000_000:  # 5 MB is minutes of speech; one turn is far less
         return Response(status_code=204)
+    if request.headers.get("x-session-id") not in SESSIONS or not spend("stt", 1, "stt_per_day"):
+        return Response(status_code=204)  # the page keeps the browser's own transcript
     try:
         text = await run_in_threadpool(elevenlabs_transcribe, audio, request.headers.get("content-type", "audio/webm"), key)
     except Exception:
@@ -480,7 +581,14 @@ if __name__ == "__main__":
         assert is_hinglish("Bhai mera sales bahut gir gaya hai") and not is_hinglish("My sales dropped, can you help?")
         r = TOOL_FUNCS["schedule_follow_up"](s, {"days": 7, "kpis": ["OOS < 5"]})
         assert r["booked"] and "11:00 AM" in s["plan"]["follow_up"]["when"]
+        # Cost guards
+        assert all(over_limit("1.2.3.4") is None for _ in range(LIMITS["turns_per_ip_hour"]))
+        assert over_limit("1.2.3.4") == "ip" and over_limit("5.6.7.8") is None
+        assert spend("tts_chars", LIMITS["tts_chars_per_day"], "tts_chars_per_day") and not spend("tts_chars", 1, "tts_chars_per_day")
         print("self-check OK:", d["headline"])
     else:
         # Local by default. For a public deploy: HOST=0.0.0.0, PORT from the platform, and set ACCESS_CODE.
-        uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8000)))
+        logging.basicConfig(level=logging.INFO)
+        # proxy_headers: behind the host's proxy, request.client.host is the visitor's IP (needed for per-IP limits).
+        uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8000)),
+                    proxy_headers=True, forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1"))
